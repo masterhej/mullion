@@ -1,0 +1,10 @@
+# rotate the latency history by one, putting the oldest frame last
+--- a/src/mullion/mullion_reflex.cpp
++++ b/src/mullion/mullion_reflex.cpp
+@@ -280,5 +280,5 @@
+   for (size_t i = 0; i < kFrames; ++i) {
+     auto &report = out[i];
+-    report = completed_[(oldest_ + i) % kFrames].report;
++    report = completed_[(oldest_ + i + 1) % kFrames].report;
+     if (previous && report.gpu_render_end_time > previous)
+       report.gpu_frame_time_us = duration(report.gpu_render_end_time - previous);

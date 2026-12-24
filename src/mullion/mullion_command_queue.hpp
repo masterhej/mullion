@@ -28,6 +28,7 @@
 #include "mullion_diag.hpp"
 #include "mullion_counter.hpp"
 #include "mullion_query.hpp"
+#include "mullion_reflex.hpp"
 #include "mullion_resource_initializer.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_statistics.hpp"
@@ -130,6 +131,7 @@ public:
   uint64_t chunk_event_id;
   uint64_t frame_;
   uint64_t signal_frame_latency_fence_;
+  uint64_t reflex_present_token = 0;
   std::function<void()> completed;
   QueryReadbacks readback;
   uint64_t resource_initializer_event_id;
@@ -149,6 +151,7 @@ public:
   void
   reset() noexcept {
     signal_frame_latency_fence_ = ~0ull;
+    reflex_present_token = 0;
     completed = {};
     readback = {};
     list_enc.reset();
@@ -174,6 +177,8 @@ private:
   std::atomic_bool draining_ = false;
   uint64_t drain_last_seq_ = 0;
   bool encoding_cancelled_ = false;
+  // installed before the first submission, owned by the D3D11 device until Shutdown joins the finish thread
+  ReflexState *reflex_ = nullptr;
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
@@ -223,6 +228,11 @@ public:
   CommandQueue(WMT::Device device);
 
   ~CommandQueue();
+
+  void
+  SetReflexState(ReflexState &state) {
+    reflex_ = &state;
+  }
 
   void Shutdown();
   void Drain();

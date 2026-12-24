@@ -1,3 +1,5 @@
+#include "dxgi_interfaces.h"
+#include "mullion_reflex.hpp"
 #include "mullion_heartbeat.hpp"
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
@@ -16,7 +18,6 @@
 #include "d3d11_query.hpp"
 #include "d3d11_swapchain.hpp"
 #include "d3d11_state_object.hpp"
-#include "dxgi_interfaces.h"
 #include "../d3d10/d3d10_device.hpp"
 #include "mullion_command_queue.hpp"
 #include "mullion_device.hpp"
@@ -375,8 +376,12 @@ private:
   UINT64 allowed_ = 0, denied_ = 0, discarded_ = 0;
   BOOL mute_ = FALSE;
 };
-class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
-friend class MTLD3D11DXGIDevice;
+class MTLD3D11DeviceImpl final : public MTLD3D11Device,
+                                 public IMTLD3D11DeviceExt,
+                                 public IMTLSwapChainFactory,
+                                 public ReflexDevice {
+  friend class MTLD3D11DXGIDevice;
+
 public:
   MTLD3D11DeviceImpl(
       MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
@@ -396,6 +401,7 @@ public:
     pipeline_cache_ = InitializePipelineCache(this);
     rasterizer_states_.CreateStateObject(&kDefaultRasterizerDesc, &default_rasterizer_state_);
     default_rasterizer_state_->Release();
+    device_.queue().SetReflexState(reflex_);
     context_ = InitializeImmediateContext(this, device_.queue());
     d3d10_ = std::make_unique<MTLD3D10Device>(this, context_.get());
     if (FeatureFlags & D3D11_CREATE_DEVICE_DEBUG)
@@ -1426,6 +1432,11 @@ public:
     return S_OK;
   };
 
+  ReflexState &
+  Reflex() override {
+    return reflex_;
+  }
+
   Device &GetMullionDevice() override { return device_; };
 
   void CreateCommandList(ID3D11CommandList** pCommandList) final {
@@ -1621,6 +1632,11 @@ public:
       if (!on12_)
         return E_NOINTERFACE;
       *ppvObject = ref(on12_.get());
+      return S_OK;
+    }
+
+    if (riid == __uuidof(IMTLReflexDevice)) {
+      *ppvObject = ref_and_cast<IMTLReflexDevice>(&d3d11_device_);
       return S_OK;
     }
 

@@ -16,6 +16,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "dxgi_interfaces.h"
+#include "mullion_reflex.hpp"
 #include "d3d12_acceleration_structure.hpp"
 #include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
@@ -27,7 +29,6 @@
 #include "Metal.hpp"
 #include "com/com_pointer.hpp"
 #include "com/com_object.hpp"
-#include "dxgi_interfaces.h"
 #include "mullion_format.hpp"
 #include "util_env.hpp"
 #include "mullion_info.hpp"
@@ -263,7 +264,9 @@ class MTLD3D12DeviceImpl;
 static mullion::mutex device_singletons_lock;
 static std::vector<std::pair<LUID, MTLD3D12DeviceImpl *>> device_singletons;
 
-class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DDestructionNotifier, ID3D12DeviceConfiguration1>> {
+class MTLD3D12DeviceImpl
+    : public MTLD3D12Object<
+          ComObject<MTLD3D12Device, ID3DDestructionNotifier, ID3D12DeviceConfiguration1, ReflexDevice>> {
   bool experimental_shader_models_ = ExperimentalShaderModelsEnabled();
   uint32_t simd_width_ = 0, total_lanes_ = 0;
   uint64_t gpu_model_ = 0;
@@ -986,6 +989,11 @@ public:
 
     if (riid == __uuidof(ID3D12DeviceConfiguration) || riid == __uuidof(ID3D12DeviceConfiguration1)) {
       *ppvObject = ref(static_cast<ID3D12DeviceConfiguration1 *>(this));
+      return S_OK;
+    }
+
+    if (riid == __uuidof(IMTLReflexDevice)) {
+      *ppvObject = ref_and_cast<IMTLReflexDevice>(this);
       return S_OK;
     }
 
@@ -2137,6 +2145,18 @@ public:
   CreateFence(UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid, void **ppFence) {
     return mullion::CreateFence(this, InitialValue, Flags, riid, ppFence);
   };
+
+  ReflexState &
+  Reflex() override {
+    return reflex_;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  GetLatency(MullionReflexFrameReport *reports) override {
+    if (reports && reflex_.isTelemetryActive())
+      SettleCommandQueueFeedback(this);
+    return ReflexDevice::GetLatency(reports);
+  }
 
   HRESULT STDMETHODCALLTYPE
   GetDeviceRemovedReason() {

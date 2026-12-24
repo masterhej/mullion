@@ -314,6 +314,8 @@ public:
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     auto began = diag::profile ? diag::Now() : 0;
+    auto &reflex = device_->Reflex();
+    auto driver_start = reflex.isTelemetryActive() ? ReflexNowUs() : 0;
     // the render targets released 2 seconds ago go back (D3D11TexturePool)
     if (device_->texture_pool)
       device_->texture_pool->age();
@@ -430,6 +432,8 @@ public:
         device_context_->UnbindResource(backbuffers_[0].ptr());
       rotate_backbuffers(chunk);
     }
+    if (driver_start)
+      chunk->reflex_present_token = reflex.recordDriverPresent(driver_start, ReflexNowUs());
     device_context_->Commit();
 
     lock.unlock(); // since PresentBoundary() will and should only stall current thread

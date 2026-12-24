@@ -5,6 +5,7 @@
 #include "util_d3dkmt.h"
 #include "Metal.hpp"
 #include "com/com_guid.hpp"
+#include <cstdint>
 
 DEFINE_COM_INTERFACE("acdf3ef1-b33a-4cb6-97bd-1c1974827e6d", IMTLDXGIAdapter)
     : public IDXGIAdapter4 {
@@ -34,6 +35,67 @@ DEFINE_COM_INTERFACE("6c030003-460a-4b19-909b-38f97d203e45",
   // else: a window that had such a chain is free for its next one then
   virtual void STDMETHODCALLTYPE ReleasedSwapChains() {}
 };
+
+// fixed-width PODs shared with the device, without an NVAPI SDK or a link from NVAPI to the renderer
+inline constexpr uint32_t kMullionReflexFrameCount = 64;
+
+struct MullionReflexSleepMode {
+  uint32_t low_latency_mode, low_latency_boost, minimum_interval_us, use_markers_to_optimize;
+};
+
+struct MullionReflexSleepStatus {
+  uint32_t low_latency_mode, fs_vrr, cpl_vsync_on, sleep_interval_us, use_game_sleep;
+};
+
+struct MullionReflexSyncParams {
+  uint32_t enable, disable, vblank_interval_us;
+  int32_t time_in_queue_us;
+  uint32_t time_in_queue_us_target;
+};
+
+struct MullionReflexFrameReport {
+  uint64_t frame_id, input_sample_time, sim_start_time, sim_end_time;
+  uint64_t render_submit_start_time, render_submit_end_time, present_start_time, present_end_time;
+  uint64_t driver_start_time, driver_end_time, os_render_queue_start_time, os_render_queue_end_time;
+  uint64_t gpu_render_start_time, gpu_render_end_time;
+  uint32_t gpu_active_render_time_us, gpu_frame_time_us;
+};
+
+DEFINE_COM_INTERFACE("b873d792-5584-4b33-83c9-ebd50f48fd05", IMTLReflexDevice) : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE GetSleepStatus(MullionReflexSleepStatus * status) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetSleepMode(const MullionReflexSleepMode *mode) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetLatencyMarker(uint64_t frame_id, uint32_t type, uint64_t now_us) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetReflexSync(const MullionReflexSyncParams *params) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetAsyncFrameMarker(
+      uint64_t frame_id, uint32_t type, uint64_t present_frame_id, uint64_t now_us
+  ) = 0;
+  virtual HRESULT STDMETHODCALLTYPE NotifyOutOfBandCommandQueue(ID3D12CommandQueue * queue, uint32_t type) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Sleep() = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetLatency(MullionReflexFrameReport * reports) = 0;
+};
+
+#define MULLION_REFLEX_DEVICE_DEFINED
+
+namespace mullion {
+inline uint64_t
+ReflexNowUs() {
+  constexpr auto microseconds = [](uint64_t qpc, uint64_t frequency) -> uint64_t {
+    if (frequency == 0)
+      return 0;
+    return (qpc / frequency) * 1'000'000 + ((qpc % frequency) * 1'000'000) / frequency;
+  };
+  static_assert(microseconds(100'000'000'000'123, 10'000'000) == 10'000'000'000'012);
+  static_assert(microseconds(1, 0) == 0);
+  static const uint64_t frequency = [] {
+    LARGE_INTEGER value{};
+    QueryPerformanceFrequency(&value);
+    return value.QuadPart;
+  }();
+  LARGE_INTEGER ticks{};
+  QueryPerformanceCounter(&ticks);
+  return microseconds(ticks.QuadPart, frequency);
+}
+} // namespace mullion
 
 // Direct3D 11 on 12 shares resources between modules that each have their own objects: only Metal ones cross, with
 // what the other module needs to make its own around them

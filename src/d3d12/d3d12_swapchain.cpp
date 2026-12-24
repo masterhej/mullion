@@ -346,6 +346,8 @@ public:
 
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+    auto &reflex = device_->Reflex();
+    auto driver_start = reflex.isTelemetryActive() ? ReflexNowUs() : 0;
     trace::PresentTrace traced(presents_, this, SyncInterval, PresentFlags);
     if (HRESULT hr = ValidatePresent(SyncInterval, PresentFlags); FAILED(hr))
       return hr;
@@ -416,11 +418,16 @@ public:
     );
     // full screen, the output's gamma ramp
     ApplyGammaRamp();
+    auto token = [&](ID3D12CommandQueue *queue) -> uint64_t {
+      if (!driver_start || reflex.isOutOfBandQueue(queue))
+        return 0;
+      return reflex.recordDriverPresent(driver_start, ReflexNowUs());
+    };
     if (present_queues_.empty()) {
       hr = queue_->Present(
           this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
           presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded,
-          async_presenter_.ptr()
+          async_presenter_.ptr(), token(queue_.ptr())
       );
       queued = SUCCEEDED(hr);
     } else {
@@ -433,7 +440,7 @@ public:
               hr = presentation_queue_->Present(
                   this, presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
                   presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_,
-                  window_occluded, async_presenter_.ptr()
+                  window_occluded, async_presenter_.ptr(), token(present.queue.ptr())
               )
           ) ||
           !(queued = true) || FAILED(hr = presentation_queue_->Signal(present_finished_.ptr(), sequence)) ||

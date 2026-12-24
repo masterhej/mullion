@@ -255,9 +255,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   struct Execute {
     RecordedLists lists;
     uint64_t targets;
+    uint64_t reflex_token = 0;
+  };
+  struct HeldPresent {
+    std::function<void()> run;
+    uint64_t reflex_token = 0;
   };
   using Releases = std::vector<std::shared_ptr<void>>;
-  using HeldItem = std::variant<std::function<void()>, Execute, Releases>;
+  using HeldItem = std::variant<std::function<void()>, Execute, Releases, HeldPresent>;
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
   std::deque<HeldItem> held_;
@@ -615,6 +620,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         // ordering boundary between each call
         while (held_.size() > 1 && std::holds_alternative<Execute>(held_[1])) {
           auto &next = std::get<Execute>(held_[1]);
+          if (next.reflex_token != work->reflex_token)
+            break;
           work->targets = std::max(work->targets, next.targets);
           if (!next.lists.empty()) {
             next.lists.front().boundary = true;
@@ -631,7 +638,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         if constexpr (std::is_same_v<T, Execute>) {
           auto began = profile_ ? diag::Now() : 0;
           auto count = work.lists.size();
-          Commit(work.lists, work.targets);
+          Commit(work.lists, work.targets, work.reflex_token);
           if (profile_)
             diag::Write(diag::Line("span", "execute", count, GetCurrentThreadId(), began, diag::Now() - began));
         } else if constexpr (std::is_same_v<T, Releases>) {
@@ -639,6 +646,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           std::function<void()> keeps = [kept = std::move(work)] {};
           std::lock_guard<mullion::mutex> commit(mutex_commit_);
           retired_.Expect(inflight_cmdbuf_seq_ - 1, std::move(keeps));
+        } else if constexpr (std::is_same_v<T, HeldPresent>) {
+          work.run();
         } else {
           work();
         }
@@ -678,32 +687,41 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // queue's event, Metal 3's completed status comes after the slot's event): its sequence number with each. an error
   // read in one removes the device, as one read before the fences would have
   mullion::mutex feedback_mutex_;
-  std::vector<std::pair<WMT::Reference<MetalCommandBuffer>, uint64_t>> unsettled_;
+  struct Feedback {
+    WMT::Reference<MetalCommandBuffer> cmdbuf;
+    uint64_t seq, reflex_token;
+    bool reflex_present;
+  };
+  std::vector<Feedback> unsettled_;
   // Metal 4: commit feedbacks the queue's handler has counted, as last read here
   uint64_t feedback_received_ = 0, feedback_errors_ = 0;
 
-  // reads what feedback has come, all of it when `wait`. on Metal 4 the queue's counts say whether anything has
-  // come and whether anything failed: with neither, there is nothing to read, and no buffer is waited for
+  // on Metal 4, only a failure or teardown needs to wait for feedback. Reflex reads what has already arrived.
   void
-  SettleFeedback(bool wait) {
+  SettleFeedback(bool wait, bool draining = false) {
     std::lock_guard lock(feedback_mutex_);
     if constexpr (Metal4) {
       auto counts = queue_.feedbackCounts();
-      if (counts.received == feedback_received_ && (!wait || counts.errors == feedback_errors_))
-        return;
-      feedback_received_ = counts.received;
-      // no new failure: what has arrived settles below, the rest is left for the next read
-      if (wait && counts.errors == feedback_errors_)
+      if (!draining && counts.errors == feedback_errors_) {
+        // a feedback read can count a buffer just before the completion thread adds it to unsettled_
+        if (counts.received == feedback_received_ && (unsettled_.empty() || !device_->Reflex().isTelemetryActive()))
+          return;
         wait = false;
+      }
+      feedback_received_ = counts.received;
       feedback_errors_ = std::max(feedback_errors_, counts.errors);
     }
-    std::erase_if(unsettled_, [&](auto &unsettled) {
-      auto &[cmdbuf, seq] = unsettled;
+    // keep Reflex submissions in queue order, even if a later present already has its feedback.
+    // errors still have to be read on every buffer.
+    bool pending = false;
+    for (auto &[cmdbuf, seq, token, present] : unsettled_) {
       if (wait)
         cmdbuf.waitUntilCompleted();
       auto status = cmdbuf.status();
-      if (status <= WMTCommandBufferStatusScheduled)
-        return false;
+      if (status <= WMTCommandBufferStatusScheduled) {
+        pending |= token != 0;
+        continue;
+      }
       if (status == WMTCommandBufferStatusError) {
         bool first = SUCCEEDED(device_->RemovedReason());
         auto line = str::format(first ? "Device error: " : "", "queue ", this, ", command buffer ", seq,
@@ -713,9 +731,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         else
           TRACE_IN(Gpu, line);
         device_->LoseDevice();
+        if (present && token)
+          device_->Reflex().cancelPresent(token);
+      } else if (token) {
+        if (pending)
+          continue;
+        device_->Reflex().recordGpuWork(cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime(), present, token, ReflexNowUs());
       }
-      return true;
-    });
+      cmdbuf = nullptr;
+    }
+    std::erase_if(unsettled_, [](const Feedback &entry) { return !entry.cmdbuf; });
   }
 
 public:
@@ -874,6 +899,8 @@ private:
     // how many encoders of each kind it has, and whether it presents: what a report of one that does not complete says
     std::array<uint16_t, kEncoderTypes> encoders{};
     bool presents = false;
+    uint64_t reflex_token = 0;
+    bool reflex_present = false;
     // Metal 3: the buffer signals its slot's event after its work; and whether what the completion thread
     // reads of it needs Metal to have completed it, not only the GPU its work (a dumped frame reads its status)
     bool signals = false, settles = false;
@@ -981,6 +1008,8 @@ private:
       wait_while(inflight.gate->closed, true);
       // cancelled or never allocated: both backends report status zero for a null buffer
       if (inflight.cmdbuf.status() < WMTCommandBufferStatusCommitted) {
+        if (inflight.reflex_present && inflight.reflex_token)
+          device_->Reflex().cancelPresent(inflight.reflex_token);
         if (inflight.semaphore)
           ReleaseSemaphore(inflight.semaphore, 1, nullptr);
         inflight = {};
@@ -1038,6 +1067,8 @@ private:
                                ", base vertex ", most->words[3], ", start instance ", most->words[4]));
         }
         device_->LoseDevice();
+        if (inflight.reflex_present && inflight.reflex_token)
+          device_->Reflex().cancelPresent(inflight.reflex_token);
       }
 
       std::vector<uint64_t> clock(profile_ && profile_->buffers[internal_seq % kCommandQueueSize].samples
@@ -1141,10 +1172,12 @@ private:
         ERR("Stream output from an indirect command needed ", omitted[1], " bytes of scratch, more than it had: the "
             "command was not run, and lists recorded from now on have that much");
       }
-      if (status <= WMTCommandBufferStatusScheduled) {
+      auto defer_feedback = [&] {
         std::lock_guard lock(feedback_mutex_);
-        unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
-      }
+        unsettled_.push_back({inflight.cmdbuf, internal_seq, inflight.reflex_token, inflight.reflex_present});
+      };
+      if (status <= WMTCommandBufferStatusScheduled)
+        defer_feedback();
       if (inflight.completed)
         inflight.completed();
       if (inflight.semaphore) {
@@ -1153,6 +1186,8 @@ private:
         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
       }
 
+      if (inflight.reflex_token && status == WMTCommandBufferStatusCompleted)
+        defer_feedback();
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not
       // held behind it. what is still to come is read at the next one, or by GetDeviceRemovedReason, which waits for
@@ -1173,6 +1208,7 @@ private:
     MTLD3D12CommandQueueImpl *queue;
     std::unique_lock<mullion::mutex> lock;
     InflightCommandBuffer *inflight;
+    uint64_t reflex_token = 0;
     WMT::Reference<WMT::Object> pool;
 
     CommittingScope(MTLD3D12CommandQueueImpl *queue, std::unique_lock<mullion::mutex> lock) :
@@ -1272,6 +1308,7 @@ private:
     End() {
       // a failed allocation still owns a slot and its lists until the preceding buffers have retired
       auto ended = inflight->cmdbuf;
+      inflight->reflex_token = reflex_token;
       inflight->gate = queue->gate_;
       if (ended)
         CommitBuffer(ended);
@@ -1377,6 +1414,9 @@ public:
         gate_->Open(true);
       }
       held_thread_.join();
+      for (auto &item : held_)
+        if (auto *present = std::get_if<HeldPresent>(&item); present && present->reflex_token)
+          device_->Reflex().cancelPresent(present->reflex_token);
     }
     // the held work's encoding has ended with it
     {
@@ -1392,6 +1432,10 @@ public:
     inflight_cmdbuf_seq_.fetch_add(1);
     inflight_cmdbuf_seq_.notify_one();
     inflight_cmdbuf_wait_thread_.join();
+    // the queue is no longer in SettleAll. finish its last reports after all latency counts have been released.
+    if (device_->Reflex().isTelemetryActive() && !unsettled_.empty())
+      SettleFeedback(true, true);
+    device_->Reflex().forgetQueue(static_cast<ID3D12CommandQueue *>(this));
     {
       std::lock_guard<mullion::mutex> watch(watch_mutex_);
       watch_stop_ = true;
@@ -1654,22 +1698,25 @@ public:
       }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     RecordedLists recorded;
+    auto &reflex = device_->Reflex();
+    uint64_t reflex_token = reflex.isTelemetryActive() ? reflex.workToken(static_cast<ID3D12CommandQueue *>(this)) : 0;
     recorded.reserve(Count);
     for (UINT i = 0; i < Count; i++)
       recorded.emplace_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]));
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
     // the queue's thread encodes the lists, so the application's thread goes on recording
-    Hold(Execute{std::move(recorded), device_->TargetVersion()}, true);
+    Hold(Execute{std::move(recorded), device_->TargetVersion(), reflex_token}, true);
     Trace("ExecuteCommandLists returns");
   }
 
   void
-  Commit(RecordedLists &recorded, uint64_t targets) {
+  Commit(RecordedLists &recorded, uint64_t targets, uint64_t reflex_token) {
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
     auto scope = StartCommitting();
+    scope.reflex_token = reflex_token;
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
       CommittingScope &scope;
@@ -2987,7 +3034,7 @@ public:
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
       std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded,
-      AsyncPresenter *async_presenter = nullptr
+      AsyncPresenter *async_presenter, uint64_t reflex_token
   ) override {
     if (device_->NamesPasses()) {
       std::chrono::steady_clock::time_point unset;
@@ -2995,19 +3042,25 @@ public:
     }
     auto state = presenter->synchronizeLayerProperties(number + 1);
     state.layer_props.display_sync_enabled = after > 0;
-    if (Holding() &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, hLantecyWaitable, after,
-              id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
-              upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded, async_presenter = Rc(async_presenter)] {
-          Commit(
-              presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number, previous.ptr(), copies,
-              scaler.ptr(), upscaled, occluded, async_presenter.ptr()
-          );
-        }))
+    if (Holding() && Hold(
+                         HeldPresent{
+                             [this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view,
+                              hLantecyWaitable, after, id, number, state, previous = Com(previous), copies,
+                              scaler = Rc(scaler), upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded,
+                              async_presenter = Rc(async_presenter), reflex_token] {
+                               Commit(
+                                   presenter, backbuffer.ptr(), view, state, hLantecyWaitable, after, id, number,
+                                   previous.ptr(), copies, scaler.ptr(), upscaled, occluded, async_presenter.ptr(),
+                                   reflex_token
+                               );
+                             },
+                             reflex_token
+                         }
+                     ))
       return S_OK;
     return Commit(
         presenter, backbuffer, view, state, hLantecyWaitable, after, id, number, previous, copies, scaler, upscaled,
-        occluded, async_presenter
+        occluded, async_presenter, reflex_token
     );
   }
 
@@ -3095,7 +3148,7 @@ public:
       Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey shown, const Presenter::PresentState &state,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous,
       const std::vector<PresentCopy> &copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded,
-      AsyncPresenter *async_presenter = nullptr
+      AsyncPresenter *async_presenter, uint64_t reflex_token
   ) {
     Trace("Present");
     FLIGHT_HEAVY(Present, "queue %p: Present %llu", this, number);
@@ -3137,6 +3190,7 @@ public:
       if (!cmdbuf) {
         if (slot)
           async_presenter->abortSlot(*slot);
+        device_->Reflex().cancelPresent(reflex_token);
         return device_->RemovedReason();
       }
     if (profile_)
@@ -3180,6 +3234,8 @@ public:
     }
     scope.inflight->semaphore = hLantecyWaitable;
     scope.inflight->presents = true;
+    scope.reflex_token = reflex_token;
+    scope.inflight->reflex_present = reflex_token != 0;
     // the work after this present is frame number + 1
     capture_.frame(device_->GetMTLDevice(), number + 1);
 

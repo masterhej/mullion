@@ -34,6 +34,7 @@
 #include "mullion_format.hpp"
 #include "mullion_info.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_reflex.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_memory.hpp"
@@ -180,7 +181,7 @@ public:
       IUnknown *swapchain, Presenter *presenter, ID3D12Resource *backbuffer, TextureViewKey view,
       HANDLE hLantecyWaitable, double after, uint64_t id, uint64_t number, ID3D12Resource *previous = nullptr,
       std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {},
-      bool occluded = false, AsyncPresenter *async_presenter = nullptr
+      bool occluded = false, AsyncPresenter *async_presenter = nullptr, uint64_t reflex_token = 0
   ) = 0;
   // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
   // completes only once the application signals it
@@ -872,6 +873,7 @@ struct Recorder;
 
 class MTLD3D12Device : public ID3D12Device15 {
 public:
+  virtual ReflexState &Reflex() = 0;
   virtual WMT::Device GetMTLDevice() = 0;
   replay::Recorder *recorder = nullptr;
   UINT64 max_buffer_length = 0;

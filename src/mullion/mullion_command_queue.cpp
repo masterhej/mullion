@@ -185,6 +185,8 @@ CommandQueue::Shutdown() {
   finishThread.join();
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
+    if (reflex_ && chunk.reflex_present_token)
+      reflex_->cancelPresent(chunk.reflex_present_token);
     chunk.reset();
   };
   event_listener_thread.join();
@@ -296,6 +298,13 @@ CommandQueue::WaitForFinishThread() {
       static bool dumped;
       if (!std::exchange(dumped, true))
         WMTFlightDump("a command buffer error");
+      if (reflex_ && chunk.reflex_present_token)
+        reflex_->cancelPresent(chunk.reflex_present_token);
+    } else if (reflex_ && reflex_->isTelemetryActive()) {
+      reflex_->recordGpuWork(
+          chunk.attached_cmdbuf.gpuStartTime(), chunk.attached_cmdbuf.gpuEndTime(),
+          chunk.signal_frame_latency_fence_ != ~0ull, chunk.reflex_present_token, diag::Now() / 1000
+      );
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
       for (auto &log : logs.elements()) {

@@ -10,7 +10,9 @@
 #include "wsi_monitor.hpp"
 #include <bit>
 #include <cstddef>
+#include <iterator>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <d3d12.h>
 #define __NVAPI_EMPTY_SAL
@@ -647,104 +649,146 @@ NvAPI_DISP_GetGDIPrimaryDisplayId(NvU32 *displayId) {
   return NVAPI_OK;
 }
 
+// a foreign device keeps the empty reports and accepts the timing hints
+static Com<IMTLReflexDevice>
+Reflex(IUnknown *device) {
+  Com<IMTLReflexDevice> reflex;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&reflex))))
+    return nullptr;
+  return reflex;
+}
+
+static Com<IMTLReflexDevice>
+Reflex(ID3D12CommandQueue *queue) {
+  Com<IMTLReflexDevice> reflex;
+  if (FAILED(queue->GetDevice(IID_PPV_ARGS(&reflex))))
+    return nullptr;
+  return reflex;
+}
+
 NVAPI_INTERFACE
-NvAPI_D3D_GetSleepStatus(IUnknown *pDev, NV_GET_SLEEP_STATUS_PARAMS *pGetSleepStatusParams) {
-  if (!pDev || !pGetSleepStatusParams)
+NvAPI_D3D_GetSleepStatus(IUnknown *pDev, NV_GET_SLEEP_STATUS_PARAMS *params) {
+  if (!pDev || !params)
     return NVAPI_INVALID_ARGUMENT;
-
-  switch (pGetSleepStatusParams->version) {
-  case NV_GET_SLEEP_STATUS_PARAMS_VER1:
-    pGetSleepStatusParams->bLowLatencyMode = false;
-    pGetSleepStatusParams->bFsVrr = false;
-    pGetSleepStatusParams->bCplVsyncOn = false;
-    pGetSleepStatusParams->sleepIntervalUs = 0;
-    pGetSleepStatusParams->bUseGameSleep = false;
-    break;
-  default:
+  if (params->version != NV_GET_SLEEP_STATUS_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
-
+  MullionReflexSleepStatus status{};
+  if (auto device = Reflex(pDev); device && FAILED(device->GetSleepStatus(&status)))
+    return NVAPI_ERROR;
+  params->bLowLatencyMode = !!status.low_latency_mode;
+  params->bFsVrr = !!status.fs_vrr;
+  params->bCplVsyncOn = !!status.cpl_vsync_on;
+  params->sleepIntervalUs = status.sleep_interval_us;
+  params->bUseGameSleep = !!status.use_game_sleep;
   return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
-NvAPI_D3D_SetSleepMode(IUnknown *pDev, NV_SET_SLEEP_MODE_PARAMS *pSetSleepModeParams) {
-  if (!pDev || !pSetSleepModeParams)
+NvAPI_D3D_SetSleepMode(IUnknown *pDev, NV_SET_SLEEP_MODE_PARAMS *params) {
+  if (!pDev || !params)
     return NVAPI_INVALID_ARGUMENT;
-
-  switch (pSetSleepModeParams->version) {
-  case NV_SET_SLEEP_MODE_PARAMS_VER1:
-    break;
-  default:
+  if (params->version != NV_SET_SLEEP_MODE_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
-
+  MullionReflexSleepMode mode{
+      !!params->bLowLatencyMode, !!params->bLowLatencyBoost, params->minimumIntervalUs, !!params->bUseMarkersToOptimize
+  };
+  if (auto device = Reflex(pDev); device && FAILED(device->SetSleepMode(&mode)))
+    return NVAPI_ERROR;
   return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
-NvAPI_D3D_SetLatencyMarker(IUnknown *pDev, NV_LATENCY_MARKER_PARAMS *pSetLatencyMarkerParams) {
-  if (!pDev || !pSetLatencyMarkerParams)
+NvAPI_D3D_SetLatencyMarker(IUnknown *pDev, NV_LATENCY_MARKER_PARAMS *params) {
+  if (!pDev || !params)
     return NVAPI_INVALID_ARGUMENT;
-
-  switch (pSetLatencyMarkerParams->version) {
-  case NV_LATENCY_MARKER_PARAMS_VER1:
-    break;
-  default:
+  if (params->version != NV_LATENCY_MARKER_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  }
-
+  if (auto device = Reflex(pDev);
+      device && FAILED(device->SetLatencyMarker(params->frameID, params->markerType, ReflexNowUs())))
+    return NVAPI_ERROR;
   return NVAPI_OK;
 }
 
-// Reflex Sync, which Streamline's Frame Generation pacing (RSYNC) hands its queue timing to every frame: the timing is
-// for the driver's present metering, and Streamline paces the frames itself, as it does on GPUs without metering
 NVAPI_INTERFACE
-NvAPI_D3D_SetReflexSync(IUnknown *pDev, NV_SET_REFLEX_SYNC_PARAMS *pSetReflexSyncParams) {
-  if (!pDev || !pSetReflexSyncParams)
+NvAPI_D3D_SetReflexSync(IUnknown *pDev, NV_SET_REFLEX_SYNC_PARAMS *params) {
+  if (!pDev || !params)
     return NVAPI_INVALID_ARGUMENT;
-  if (pSetReflexSyncParams->version != NV_SET_REFLEX_SYNC_PARAMS_VER1)
+  if (params->version != NV_SET_REFLEX_SYNC_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  MullionReflexSyncParams sync{
+      !!params->bEnable, !!params->bDisable, params->vblankIntervalUs, params->timeInQueueUs,
+      params->timeInQueueUsTarget
+  };
+  if (auto device = Reflex(pDev); device && FAILED(device->SetReflexSync(&sync)))
+    return NVAPI_ERROR;
   return NVAPI_OK;
 }
 
-// the frame markers of a queue whose work is not the frame's (Frame Generation's), and which queues those are: for
-// Reflex's latency reports, which have no figures here (NvAPI_D3D_GetLatency)
 NVAPI_INTERFACE
-NvAPI_D3D12_SetAsyncFrameMarker(ID3D12CommandQueue *pCommandQueue, NV_ASYNC_FRAME_MARKER_PARAMS *pSetAsyncFrameMarkerParams) {
-  if (!pCommandQueue || !pSetAsyncFrameMarkerParams)
+NvAPI_D3D12_SetAsyncFrameMarker(ID3D12CommandQueue *pCommandQueue, NV_ASYNC_FRAME_MARKER_PARAMS *params) {
+  if (!pCommandQueue || !params)
     return NVAPI_INVALID_ARGUMENT;
-  if (pSetAsyncFrameMarkerParams->version != NV_ASYNC_FRAME_MARKER_PARAMS_VER1)
+  if (params->version != NV_ASYNC_FRAME_MARKER_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  if (auto device = Reflex(pCommandQueue);
+      device &&
+      FAILED(device->SetAsyncFrameMarker(params->frameID, params->markerType, params->presentFrameID, ReflexNowUs())))
+    return NVAPI_ERROR;
   return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
 NvAPI_D3D12_NotifyOutOfBandCommandQueue(ID3D12CommandQueue *pCommandQueue, NV_OUT_OF_BAND_CQ_TYPE cqType) {
-  return pCommandQueue ? NVAPI_OK : NVAPI_INVALID_ARGUMENT;
+  if (!pCommandQueue)
+    return NVAPI_INVALID_ARGUMENT;
+  if (auto device = Reflex(pCommandQueue); device && FAILED(device->NotifyOutOfBandCommandQueue(pCommandQueue, cqType)))
+    return NVAPI_ERROR;
+  return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
 NvAPI_D3D_Sleep(IUnknown *pDev) {
   if (!pDev)
     return NVAPI_INVALID_ARGUMENT;
-
+  if (auto device = Reflex(pDev); device && FAILED(device->Sleep()))
+    return NVAPI_ERROR;
   return NVAPI_OK;
 }
 
 NVAPI_INTERFACE
-NvAPI_D3D_GetLatency(IUnknown *pDev, NV_LATENCY_RESULT_PARAMS *pGetLatencyParams) {
-  if (!pDev || !pGetLatencyParams)
+NvAPI_D3D_GetLatency(IUnknown *pDev, NV_LATENCY_RESULT_PARAMS *params) {
+  if (!pDev || !params)
     return NVAPI_INVALID_ARGUMENT;
-
-  switch (pGetLatencyParams->version) {
-  case NV_LATENCY_RESULT_PARAMS_VER1:
-    memset(pGetLatencyParams->frameReport, 0, sizeof(pGetLatencyParams->frameReport));
-    break;
-  default:
+  if (params->version != NV_LATENCY_RESULT_PARAMS_VER1)
     return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  memset(params->frameReport, 0, sizeof(params->frameReport));
+  auto device = Reflex(pDev);
+  if (!device)
+    return NVAPI_OK;
+  static_assert(std::extent_v<decltype(params->frameReport)> == kMullionReflexFrameCount);
+  MullionReflexFrameReport frames[kMullionReflexFrameCount]{};
+  if (FAILED(device->GetLatency(frames)))
+    return NVAPI_ERROR;
+  for (size_t i = 0; i < std::size(frames); ++i) {
+    auto &out = params->frameReport[i];
+    const auto &frame = frames[i];
+    out.frameID = frame.frame_id;
+    out.inputSampleTime = frame.input_sample_time;
+    out.simStartTime = frame.sim_start_time;
+    out.simEndTime = frame.sim_end_time;
+    out.renderSubmitStartTime = frame.render_submit_start_time;
+    out.renderSubmitEndTime = frame.render_submit_end_time;
+    out.presentStartTime = frame.present_start_time;
+    out.presentEndTime = frame.present_end_time;
+    out.driverStartTime = frame.driver_start_time;
+    out.driverEndTime = frame.driver_end_time;
+    out.osRenderQueueStartTime = frame.os_render_queue_start_time;
+    out.osRenderQueueEndTime = frame.os_render_queue_end_time;
+    out.gpuRenderStartTime = frame.gpu_render_start_time;
+    out.gpuRenderEndTime = frame.gpu_render_end_time;
+    out.gpuActiveRenderTimeUs = frame.gpu_active_render_time_us;
+    out.gpuFrameTimeUs = frame.gpu_frame_time_us;
   }
-
   return NVAPI_OK;
 }
 

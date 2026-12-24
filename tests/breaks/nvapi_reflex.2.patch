@@ -1,0 +1,11 @@
+# leave cancelled Reflex present tokens pending instead of retiring them
+--- a/src/mullion/mullion_reflex.cpp
++++ b/src/mullion/mullion_reflex.cpp
+@@ -224,6 +224,6 @@
+ void
+ ReflexState::cancelPresent(uint64_t present_token) {
+-  if (!present_token)
++  if (true || !present_token)
+     return;
+   std::lock_guard lock(mutex_);
+   if (present_token >= next_present_ || present_token < next_completion_)

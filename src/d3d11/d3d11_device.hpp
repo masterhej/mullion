@@ -107,7 +107,7 @@ private:
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
-
+  virtual ReflexState &Reflex() = 0;
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 
   virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
