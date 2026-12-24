@@ -1,0 +1,10 @@
+# keep applying the game's frame cap while Reflex Sync owns pacing
+--- a/src/mullion/mullion_reflex.cpp
++++ b/src/mullion/mullion_reflex.cpp
+@@ -56,5 +56,5 @@
+   const bool boost = mode_.low_latency_boost != 0;
+   // Frame Generation owns the cadence until both Reflex Sync and its render/present queues are gone.
+-  if (sync_enabled_ || std::any_of(queues_.begin(), queues_.end(), [](const auto &queue) {
++  if (std::any_of(queues_.begin(), queues_.end(), [](const auto &queue) {
+         return queue.second != ReflexOutOfBandQueueType::Ignore;
+       })) {

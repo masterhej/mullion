@@ -10,6 +10,15 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef MULLION_REFLEX_DEVICE_DEFINED
+#include "config/config.hpp"
+#include "mullion_qos.hpp"
+#include "util_env.hpp"
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
+
 namespace mullion {
 
 // NV_LATENCY_MARKER_TYPE and NV_OUT_OF_BAND_CQ_TYPE in nvapi.h
@@ -39,6 +48,14 @@ struct ReflexSleepStatus {
   uint32_t low_latency_mode, fs_vrr, cpl_vsync_on, sleep_interval_us, use_game_sleep;
 };
 
+struct ReflexSleepPlan {
+  uint64_t sleep_us = 0;
+  uint64_t deadline_us = 0;
+  bool boost_qos = false;
+};
+
+uint64_t ReflexRefreshIntervalUs(double seconds);
+
 struct ReflexSyncParams {
   uint32_t enable, disable, vblank_interval_us;
   int32_t time_in_queue_us;
@@ -66,6 +83,9 @@ public:
   void setSleepMode(ReflexSleepMode mode);
   ReflexSleepStatus getSleepStatus() const;
   void recordSleepCall();
+  void recordPresentPacing(uint32_t sync_interval, uint64_t wait_credit_us, uint64_t refresh_interval_us = 0);
+  ReflexSleepPlan planSleep(uint64_t now_us, bool pacing_enabled);
+  void recordSleepCompleted(uint64_t deadline_us, uint64_t wake_us);
   void setReflexSync(ReflexSyncParams params);
   bool isReflexSyncEnabled() const;
   void notifyOutOfBandQueue(const void *queue_key, ReflexOutOfBandQueueType type);
@@ -90,6 +110,9 @@ private:
   mutable std::mutex mutex_;
   ReflexSleepMode mode_{};
   bool use_game_sleep_ = false;
+  uint32_t last_planned_sleep_us_ = 0, last_sync_interval_ = 0;
+  uint64_t next_cap_deadline_us_ = 0, wait_credit_us_ = 0, last_refresh_interval_us_ = 0;
+  uint64_t cpu_ema_us_ = 0, gpu_ema_us_ = 0, overshoot_ema_us_ = 0;
   ReflexSyncParams sync_{};
   bool sync_enabled_ = false;
   std::unordered_map<const void *, ReflexOutOfBandQueueType> queues_;
@@ -126,10 +149,59 @@ private:
   size_t count_ = 0, oldest_ = 0;
   Frame &pending(uint64_t token);
   Frame *findFrame(uint64_t token);
+  void updatePacing(const ReflexFrameReport &report);
   void publish();
 };
 
 #ifdef MULLION_REFLEX_DEVICE_DEFINED
+inline bool
+ReflexPacingEnabled() {
+  auto value = env::getEnvVar("MULLION_REFLEX_PACING");
+  if (value == "1" || value == "0")
+    return value == "1";
+  return Config::getInstance().getOption<bool>("dxgi.reflexPacing", false);
+}
+
+inline uint64_t
+ReflexWaitElapsedUs(uint64_t wait_start) {
+  if (!wait_start)
+    return 0;
+  const auto now = ReflexNowUs();
+  return now > wait_start ? now - wait_start : 0;
+}
+
+inline void
+ReflexWaitUntil(uint64_t deadline_us) {
+  struct Timer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+    Timer() {
+      if (!handle)
+        handle = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }
+    Timer(const Timer &) = delete;
+    Timer &operator=(const Timer &) = delete;
+    ~Timer() {
+      if (handle)
+        CloseHandle(handle);
+    }
+  };
+  thread_local const Timer timer;
+  // Wine can wake a high resolution timer about half a millisecond late. leave that much slack before the QPC tail.
+  for (auto now = ReflexNowUs(); now && now < deadline_us; now = ReflexNowUs()) {
+    auto remaining = deadline_us - now;
+    if (remaining <= 800) {
+      YieldProcessor();
+      continue;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>((remaining - 750) * 10);
+    if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
+        WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
+      ::Sleep(1);
+  }
+}
+
 // IUnknown belongs to the D3D device on both paths
 class ReflexDevice : public IMTLReflexDevice {
 protected:
@@ -182,7 +254,21 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Sleep() final {
-    reflex_.recordSleepCall();
+    static const bool enabled = ReflexPacingEnabled();
+    if (!enabled) {
+      reflex_.recordSleepCall();
+      return S_OK;
+    }
+    const auto plan = reflex_.planSleep(ReflexNowUs(), true);
+    thread_local bool boosted = false;
+    if (plan.boost_qos && !boosted) {
+      boosted = true;
+      qos::Render();
+    }
+    if (plan.sleep_us) {
+      ReflexWaitUntil(plan.deadline_us);
+      reflex_.recordSleepCompleted(plan.deadline_us, ReflexNowUs());
+    }
     return S_OK;
   }
 

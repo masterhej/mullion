@@ -2,6 +2,10 @@
 test('host_reflex_state', executable('host_reflex_state', ['reflex_state.cpp', '../../src/mullion/mullion_reflex.cpp'],
                                      include_directories : include_directories('../../src/mullion'),
                                      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_reflex_pacing',
+     executable('host_reflex_pacing', ['reflex_pacing.cpp', '../../src/mullion/mullion_reflex.cpp'],
+                include_directories : include_directories('../../src/mullion'),
+                override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_async_present_ring', executable('host_async_present_ring', 'async_present_ring.cpp',
                                           override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_colorspace', executable('host_colorspace', 'colorspace.cpp',

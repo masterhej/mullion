@@ -386,6 +386,7 @@ public:
     }
 
     double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
+    auto refresh_us = driver_start && SyncInterval ? ReflexRefreshIntervalUs(vsync_duration / SyncInterval) : 0;
     uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
 
     auto &cmd_queue = device_->GetMullionDevice().queue();
@@ -393,6 +394,7 @@ public:
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (!native_view_ && !window_occluded)
       chunk->completed = [presenter = presenter, vsync_duration] { presenter->drawToWindow(vsync_duration); };
+    auto wait_start = driver_start && frame_latency_fence_ ? ReflexNowUs() : 0;
     ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();
@@ -427,6 +429,7 @@ public:
       }
       this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
     });
+    auto wait_us = ReflexWaitElapsedUs(wait_start);
     if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE)) {
       if (desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
         device_context_->UnbindResource(backbuffers_[0].ptr());
@@ -438,9 +441,14 @@ public:
 
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
+    wait_start = driver_start ? ReflexNowUs() : 0;
     cmd_queue.PresentBoundary();
     if (window_occluded)
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
+    if (driver_start) {
+      wait_us += std::min(ReflexWaitElapsedUs(wait_start), UINT64_MAX - wait_us);
+      reflex.recordPresentPacing(SyncInterval, wait_us, refresh_us);
+    }
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       diag::LatencyPresented(present_semaphore_);

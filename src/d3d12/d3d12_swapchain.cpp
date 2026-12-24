@@ -361,6 +361,7 @@ public:
     if (PresentFlags & DXGI_PRESENT_TEST)
       return hr;
     auto began = diag::profile ? diag::Now() : 0;
+    uint64_t wait_us = 0;
     // without the waitable object, Present waits while kPresentLatency frames are queued, as DXGI's does: a game that
     // records a frame per Present runs no further ahead of the GPU (each frame's allocators hold what its lists
     // recorded until it completes). the queue releases a frame's count once it is shown or dropped. it stops waiting
@@ -372,6 +373,7 @@ public:
       // the counts of frames that went ahead without one: taken back as their frames give them
       while (latency_owed_ && WaitForSingleObject(present_semaphore_, 0) == WAIT_OBJECT_0)
         latency_owed_--;
+      auto wait_start = driver_start ? ReflexNowUs() : 0;
       auto held = [&] {
         return queue_->HoldsWork() || (presentation_queue_ && presentation_queue_->HoldsWork()) ||
                (!present_queues_.empty() && static_cast<MTLD3D12CommandQueue *>(present_queues_[current_buffer_].queue.ptr())->HoldsWork());
@@ -388,6 +390,7 @@ public:
           break;
         }
       }
+      wait_us = ReflexWaitElapsedUs(wait_start);
       if (took && diag::profile)
         diag::LatencyTaken(present_semaphore_);
     }
@@ -405,6 +408,7 @@ public:
       FollowLayerSize();
 
     double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
+    auto refresh_us = driver_start && SyncInterval ? ReflexRefreshIntervalUs(vsync_duration / SyncInterval) : 0;
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new
@@ -421,6 +425,7 @@ public:
     auto token = [&](ID3D12CommandQueue *queue) -> uint64_t {
       if (!driver_start || reflex.isOutOfBandQueue(queue))
         return 0;
+      reflex.recordPresentPacing(SyncInterval, wait_us, refresh_us);
       return reflex.recordDriverPresent(driver_start, ReflexNowUs());
     };
     if (present_queues_.empty()) {

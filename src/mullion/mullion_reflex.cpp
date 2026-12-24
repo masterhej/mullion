@@ -6,9 +6,19 @@
 
 namespace mullion {
 
+uint64_t
+ReflexRefreshIntervalUs(double seconds) {
+  const double us = seconds * 1'000'000 + 0.5;
+  return us > 0 && us < static_cast<double>(UINT64_MAX) ? static_cast<uint64_t>(us) : 0;
+}
+
 void
 ReflexState::setSleepMode(ReflexSleepMode mode) {
   std::lock_guard lock(mutex_);
+  if (mode.minimum_interval_us != mode_.minimum_interval_us)
+    next_cap_deadline_us_ = 0;
+  if (mode.minimum_interval_us != mode_.minimum_interval_us || mode.low_latency_mode != mode_.low_latency_mode)
+    last_planned_sleep_us_ = 0;
   mode_ = mode;
   active_.store(true, std::memory_order_relaxed);
 }
@@ -16,14 +26,77 @@ ReflexState::setSleepMode(ReflexSleepMode mode) {
 ReflexSleepStatus
 ReflexState::getSleepStatus() const {
   std::lock_guard lock(mutex_);
-  return {mode_.low_latency_mode, 0, 0, mode_.minimum_interval_us, use_game_sleep_};
+  auto interval = last_planned_sleep_us_ ? last_planned_sleep_us_ : mode_.minimum_interval_us;
+  return {mode_.low_latency_mode, 0, 0, interval, use_game_sleep_};
 }
 
 void
 ReflexState::recordSleepCall() {
+  planSleep(0, false);
+}
+
+void
+ReflexState::recordPresentPacing(uint32_t sync_interval, uint64_t wait_credit_us, uint64_t refresh_interval_us) {
+  std::lock_guard lock(mutex_);
+  last_sync_interval_ = sync_interval;
+  last_refresh_interval_us_ = refresh_interval_us;
+  wait_credit_us_ += std::min(wait_credit_us, UINT64_MAX - wait_credit_us_);
+}
+
+ReflexSleepPlan
+ReflexState::planSleep(uint64_t now_us, bool pacing_enabled) {
   std::lock_guard lock(mutex_);
   use_game_sleep_ = true;
   active_.store(true, std::memory_order_relaxed);
+  if (!pacing_enabled)
+    return {0, now_us, false};
+
+  const auto credit = std::exchange(wait_credit_us_, 0);
+  last_planned_sleep_us_ = 0;
+  const bool boost = mode_.low_latency_boost != 0;
+  // Frame Generation owns the cadence until both Reflex Sync and its render/present queues are gone.
+  if (sync_enabled_ || std::any_of(queues_.begin(), queues_.end(), [](const auto &queue) {
+        return queue.second != ReflexOutOfBandQueueType::Ignore;
+      })) {
+    next_cap_deadline_us_ = 0;
+    return {0, now_us, boost};
+  }
+  const uint64_t interval = mode_.minimum_interval_us;
+  if (!mode_.low_latency_mode && !interval)
+    return {0, now_us, false};
+
+  // early frames keep the cadence. the first frame and any missed deadline anchor it to now.
+  uint64_t cap_delay = 0;
+  if (interval) {
+    const auto target = std::max(now_us, next_cap_deadline_us_);
+    cap_delay = target - now_us;
+    next_cap_deadline_us_ = target + std::min(interval, UINT64_MAX - target);
+  }
+
+  // a wait in Present already counts against the absolute cap. deduct it once from the longer of GPU and vblank.
+  uint64_t ll_delay = 0;
+  if (mode_.low_latency_mode && cpu_ema_us_ > 0) {
+    uint64_t target = gpu_ema_us_;
+    if (last_sync_interval_ && last_refresh_interval_us_) {
+      auto refresh = std::min(last_refresh_interval_us_, UINT64_MAX / last_sync_interval_);
+      target = std::max(target, refresh * last_sync_interval_);
+    }
+    const uint64_t budget = cpu_ema_us_ + 750 + overshoot_ema_us_;
+    if (target > budget && target - budget > credit)
+      ll_delay = target - budget - credit;
+  }
+  auto delay = std::min<uint64_t>(std::max(cap_delay, ll_delay), 250'000);
+  delay = std::min(delay, UINT64_MAX - now_us);
+  last_planned_sleep_us_ = static_cast<uint32_t>(delay);
+  return {delay, now_us + delay, boost};
+}
+
+void
+ReflexState::recordSleepCompleted(uint64_t deadline_us, uint64_t wake_us) {
+  std::lock_guard lock(mutex_);
+  // bound the contribution of a descheduled thread to the next frame's safety margin.
+  auto late = wake_us > deadline_us ? wake_us - deadline_us : 0;
+  overshoot_ema_us_ = (7 * overshoot_ema_us_ + std::min<uint64_t>(late, 4'000)) / 8;
 }
 
 void
@@ -264,6 +337,28 @@ ReflexState::recordGpuWork(
 }
 
 void
+ReflexState::updatePacing(const ReflexFrameReport &report) {
+  auto smooth = [](uint64_t &estimate, uint32_t sample) {
+    if (sample)
+      estimate = estimate ? (7 * estimate + sample) / 8 : sample;
+  };
+  // blocking inside Present already contributes wait credit.
+  auto end = report.present_start_time ? report.present_start_time : report.driver_start_time;
+  if (!end)
+    end = report.driver_end_time;
+  if (report.sim_start_time && end > report.sim_start_time)
+    smooth(cpu_ema_us_, duration(end - report.sim_start_time));
+
+  auto gpu = report.gpu_active_render_time_us;
+  if (!gpu && count_) {
+    auto previous = completed_[(oldest_ + count_ - 1) % kFrames].report.gpu_render_end_time;
+    if (previous && report.gpu_render_end_time > previous)
+      gpu = duration(report.gpu_render_end_time - previous);
+  }
+  smooth(gpu_ema_us_, gpu);
+}
+
+void
 ReflexState::publish() {
   // Metal feedback can arrive in a different order from submission
   while (next_completion_ < next_present_) {
@@ -271,6 +366,7 @@ ReflexState::publish() {
     if (frame.token != next_completion_ || (!frame.ready && !frame.cancelled))
       break;
     if (!frame.cancelled) {
+      updatePacing(frame.report);
       auto &slot = completed_[(oldest_ + count_) % kFrames];
       if (count_ == kFrames) {
         previous_gpu_end_ = slot.report.gpu_render_end_time;
